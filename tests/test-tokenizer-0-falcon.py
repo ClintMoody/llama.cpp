@@ -41,6 +41,7 @@ tests = [
     "    Hello\n    Hello",
     "\n =",
     "' era",
+    "Hello, y'all! How are you 😁 ?我想在apple工作1314151天～",
 ]
 
 for text in tests:
