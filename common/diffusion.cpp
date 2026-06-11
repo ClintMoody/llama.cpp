@@ -507,6 +507,7 @@ void diffusion_generate_entropy_bound(llama_context *             ctx,
     float   prev_temp_inv = 1.0f;
     int     held          = 0;
     bool    finished      = false;
+    bool    failed        = false;
 
     for (int32_t cur_step = S; cur_step >= 1 && !finished; --cur_step) {
         const int32_t step_idx = S - cur_step;                    // 0-based
@@ -539,6 +540,7 @@ void diffusion_generate_entropy_bound(llama_context *             ctx,
 
         if (llama_decode(ctx, batch) != 0) {
             LOG_ERR("%s: failed to decode at step %d\n", __func__, step_idx);
+            failed = true;
             break;
         }
         const float * logits = llama_get_logits(ctx);             // canvas rows packed: [C or max_length, n_vocab]
@@ -625,5 +627,5 @@ void diffusion_generate_entropy_bound(llama_context *             ctx,
         llama_diffusion_set_phase(model, /*PKV_UNIFIED=*/0, 0);  // restore default for later turns / masked path
     }
     llama_batch_free(batch);
-    n_generated = params.max_length;
+    n_generated = failed ? 0 : params.max_length;
 }

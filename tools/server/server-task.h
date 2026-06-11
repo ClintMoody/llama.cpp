@@ -78,6 +78,7 @@ struct task_params {
 
     struct common_params_sampling sampling;
     struct common_params_speculative speculative;
+    struct common_params_diffusion diffusion;
 
     // response formatting
     bool               verbose  = false;

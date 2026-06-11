@@ -2550,6 +2550,13 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     }
 
     if (!is_partial) {
+        // Gemma 4 style models may answer entirely inside an unclosed thought channel (commonly
+        // right after a tool response); surface the text as content so clients receive an answer
+        if (params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4 &&
+                msg.content.empty() && msg.tool_calls.empty() && !msg.reasoning_content.empty()) {
+            msg.content = msg.reasoning_content;
+        }
+
         LOG_DBG("Parsed message: %s\n", common_chat_msgs_to_json_oaicompat({ msg }).at(0).dump().c_str());
     }
     return msg;

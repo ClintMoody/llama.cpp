@@ -307,6 +307,16 @@ task_params server_task::params_from_json_cmpl(
 
     params.speculative = defaults.speculative;
 
+    // per-request overrides for the diffusion generation path (canvas block-diffusion models)
+    params.diffusion                  = params_base.diffusion;
+    params.diffusion.blocks           = json_value(data, "diffusion.blocks",           params.diffusion.blocks);
+    params.diffusion.eb_max_steps     = json_value(data, "diffusion.eb_max_steps",     params.diffusion.eb_max_steps);
+    params.diffusion.eb_t_min         = json_value(data, "diffusion.eb_t_min",         params.diffusion.eb_t_min);
+    params.diffusion.eb_t_max         = json_value(data, "diffusion.eb_t_max",         params.diffusion.eb_t_max);
+    params.diffusion.eb_entropy_bound = json_value(data, "diffusion.eb_entropy_bound", params.diffusion.eb_entropy_bound);
+    params.diffusion.eb_stability     = json_value(data, "diffusion.eb_stability",     params.diffusion.eb_stability);
+    params.diffusion.eb_confidence    = json_value(data, "diffusion.eb_confidence",    params.diffusion.eb_confidence);
+
     // TODO: to keep things simple, we disable speculative parameter adjustments for now
 #if 0
     // TODO: for now, be able to adjust only the draft-model based speculative parameters

@@ -12,6 +12,8 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "diffusion.h"
+#include "gguf.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
@@ -106,6 +108,10 @@ struct server_slot {
 
     int32_t n_prompt_tokens_cache     = 0;
     int32_t n_prompt_tokens_processed = 0;
+
+    // diffusion generation mode (block-autoregressive denoising)
+    int32_t diff_block_i  = 0;
+    int32_t diff_n_blocks = 0;
 
     size_t last_nl_pos = 0;
 
@@ -227,6 +233,9 @@ struct server_slot {
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
+
+        diff_block_i  = 0;
+        diff_n_blocks = 0;
 
         // clear speculative decoding stats
         n_draft_total = 0;
@@ -699,6 +708,13 @@ private:
 
     common_speculative_ptr spec;
 
+    // diffusion generation mode (canvas block-diffusion models, e.g. DiffusionGemma)
+    bool                diffusion_mode   = false;
+    int32_t             diffusion_canvas = 0;       // GGUF diffusion.canvas_length
+    int                 n_gpu_devs       = 0;       // for the prefix-KV-cache auto policy
+    diffusion_eb_params eb_base;                    // entropy-bound defaults from GGUF metadata
+    llama_context_ptr   ctx_diffusion;              // owns ctx_tgt (created after enabling self-conditioning)
+
     bool add_bos_token = true;
 
     int32_t n_ctx; // total context for all clients / slots
@@ -735,6 +751,7 @@ private:
         ctx_dft.reset();
         model_dft.reset();
 
+        ctx_diffusion.reset();
         llama_init.reset();
 
         ctx_tgt = nullptr;
@@ -768,7 +785,63 @@ private:
         SRV_INF("loading model '%s'\n", params.model.path.c_str());
 
         params_base = params;
-        params_base.n_outputs_max = server_n_outputs_max(params_base);
+
+        // detect diffusion-arch models from the GGUF metadata before any context exists: the diffusion
+        // path needs logits for all positions and a context created after enabling self-conditioning
+        {
+            std::string arch;
+
+            gguf_init_params meta_params = { /*no_alloc*/ true, /*ctx*/ nullptr };
+            gguf_context * meta = gguf_init_from_file(params_base.model.path.c_str(), meta_params);
+            if (meta) {
+                const int64_t i_arch = gguf_find_key(meta, "general.architecture");
+                if (i_arch >= 0) {
+                    arch = gguf_get_val_str(meta, i_arch);
+                }
+                gguf_free(meta);
+            }
+
+            diffusion_mode = arch == "diffusion-gemma" || arch == "dream" || arch == "llada" ||
+                             arch == "llada-moe"       || arch == "rnd1";
+        }
+
+        if (diffusion_mode) {
+            if (!params_base.mmproj.path.empty()) {
+                SRV_ERR("%s", "multimodal is not supported in diffusion mode\n");
+                return false;
+            }
+            if (params_base.speculative.has_dft() ||
+                    std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                              COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end()) {
+                SRV_ERR("%s", "speculative decoding is not supported in diffusion mode\n");
+                return false;
+            }
+            if (!params_base.lora_adapters.empty()) {
+                SRV_ERR("%s", "lora is not supported in diffusion mode\n");
+                return false;
+            }
+            if (params_base.n_parallel > 1) {
+                SRV_WRN("diffusion mode requires the whole sequence in one ubatch, setting n_parallel = 1 (was %d)\n",
+                        params_base.n_parallel);
+            }
+            params_base.n_parallel             = 1;
+            params_base.ctx_shift              = false;
+            params_base.n_cache_reuse          = 0;
+            params_base.cache_ram_mib          = 0;
+            params_base.cache_prompt           = false;
+            params_base.n_ctx_checkpoints      = 0;
+            params_base.slot_prompt_similarity = 0.0f;
+
+            n_gpu_devs = 0;
+            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                const auto dt = ggml_backend_dev_type(ggml_backend_dev_get(i));
+                if (dt == GGML_BACKEND_DEVICE_TYPE_GPU || dt == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    n_gpu_devs++;
+                }
+            }
+        }
+
+        params_base.n_outputs_max = diffusion_mode ? 0 : server_n_outputs_max(params_base); // 0 = n_batch
 
         std::string & mmproj_path = params_base.mmproj.path;
         bool has_mmproj = !mmproj_path.empty();
@@ -890,7 +963,7 @@ private:
             }
         }
 
-        llama_init = common_init_from_params(params_base);
+        llama_init = common_init_from_params(params_base, /*model_only*/ diffusion_mode);
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -898,6 +971,53 @@ private:
         if (model_tgt == nullptr) {
             SRV_ERR("failed to load model, '%s'\n", params_base.model.path.c_str());
             return false;
+        }
+
+        if (diffusion_mode) {
+            if (!llama_model_is_diffusion(model_tgt)) {
+                SRV_ERR("%s", "model architecture mismatch for diffusion mode\n");
+                return false;
+            }
+
+            auto meta_f = [&](const char * key, float def) -> float {
+                char buf[32];
+                return llama_model_meta_val_str(model_tgt, key, buf, sizeof(buf)) >= 0 ? strtof(buf, nullptr) : def;
+            };
+            auto meta_i = [&](const char * key, int32_t def) -> int32_t {
+                char buf[32];
+                return llama_model_meta_val_str(model_tgt, key, buf, sizeof(buf)) >= 0 ? (int32_t) strtol(buf, nullptr, 10) : def;
+            };
+
+            diffusion_canvas = meta_i("diffusion.canvas_length", 0);
+            if (diffusion_canvas <= 0) {
+                SRV_ERR("%s", "the server supports only canvas block-diffusion models (diffusion.canvas_length > 0); "
+                        "use llama-diffusion-cli for masked-diffusion models\n");
+                return false;
+            }
+
+            eb_base.max_denoising_steps  = meta_i("diffusion.eb_max_steps", 48);
+            eb_base.t_min                = meta_f("diffusion.eb_t_min", 0.4f);
+            eb_base.t_max                = meta_f("diffusion.eb_t_max", 0.8f);
+            eb_base.entropy_bound        = meta_f("diffusion.eb_entropy_bound", 0.1f);
+            eb_base.stability_threshold  = meta_i("diffusion.eb_stability_threshold", 1);
+            eb_base.confidence_threshold = meta_f("diffusion.eb_confidence_threshold", 0.005f);
+
+            // enable self-conditioning before context creation so the compute reserve includes it
+            llama_diffusion_set_sc(model_tgt, nullptr, 0.0f, 1.0f, true);
+
+            auto cparams = common_context_params_to_llama(params_base);
+
+            ctx_diffusion.reset(llama_init_from_model(model_tgt, cparams));
+            if (!ctx_diffusion) {
+                SRV_ERR("%s", "failed to create context\n");
+                return false;
+            }
+            ctx_tgt = ctx_diffusion.get();
+
+            SRV_INF("diffusion mode: canvas_length = %d, eb: max_steps = %d, t = [%.3f, %.3f], "
+                    "entropy_bound = %.4f, stability = %d, confidence = %.4f\n",
+                    diffusion_canvas, eb_base.max_denoising_steps, eb_base.t_min, eb_base.t_max,
+                    eb_base.entropy_bound, eb_base.stability_threshold, eb_base.confidence_threshold);
         }
 
         vocab = llama_model_get_vocab(model_tgt);
@@ -1518,6 +1638,9 @@ private:
             // TODO: speculative decoding requires multiple samples per batch - not supported yet
             backend_sampling &= !(slot.can_speculate());
 
+            // the diffusion path does its own sampling on the full logits
+            backend_sampling &= !diffusion_mode;
+
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             backend_sampling &= !need_pre_sample_logits;
 
@@ -1765,6 +1888,14 @@ private:
     bool check_no_mtmd(const int id_task) {
         if (mctx) {
             send_error(id_task, "This feature is not supported by multimodal", ERROR_TYPE_NOT_SUPPORTED);
+            return false;
+        }
+        return true;
+    }
+
+    bool check_no_diffusion(const int id_task) {
+        if (diffusion_mode) {
+            send_error(id_task, "This feature is not supported in diffusion mode", ERROR_TYPE_NOT_SUPPORTED);
             return false;
         }
         return true;
@@ -2226,7 +2357,7 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SLOT_SAVE:
                 {
-                    if (!check_no_mtmd(task.id)) {
+                    if (!check_no_mtmd(task.id) || !check_no_diffusion(task.id)) {
                         break;
                     }
 
@@ -2267,7 +2398,7 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SLOT_RESTORE:
                 {
-                    if (!check_no_mtmd(task.id)) break;
+                    if (!check_no_mtmd(task.id) || !check_no_diffusion(task.id)) break;
                     const int id_slot = task.slot_action.id_slot;
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
@@ -2383,6 +2514,223 @@ private:
         }
     }
 
+    // cut a denoised canvas at the first end-of-generation token, or at the onset of a repetition
+    // loop (a token recurring at stride 1-2 for >= 6 steps); mirrors trim_canvas in diffusion-cli
+    size_t diffusion_trim_canvas(const llama_token * canvas, size_t n) const {
+        size_t cut = n;
+        for (size_t i = 0; i < n; i++) {
+            if (llama_vocab_is_eog(vocab, canvas[i])) {
+                cut = i;
+                break;
+            }
+        }
+        for (size_t i = 0; i + 1 < cut; i++) {
+            bool loop = false;
+            for (size_t stride = 1; stride <= 2 && !loop; stride++) {
+                size_t reps = 0;
+                for (size_t j = i; j + stride < n && canvas[j] == canvas[j + stride]; j += stride) {
+                    reps++;
+                }
+                loop = reps >= 6;
+            }
+            if (loop) {
+                cut = i;
+                break;
+            }
+        }
+        return cut;
+    }
+
+    // block-autoregressive generation for canvas diffusion models: denoise one canvas per call,
+    // emit its finalized tokens through process_token() (same pattern as the speculative loop),
+    // commit them to the prefix and leave the slot GENERATING until a stop condition
+    void update_slot_diffusion(server_slot & slot) {
+        const int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+
+        if (slot.state == SLOT_STATE_STARTED) {
+            slot.t_start_process_prompt = ggml_time_us();
+            slot.t_start_generation = 0;
+
+            if (slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->is_parent() || slot.task->is_child()) {
+                send_error(slot, "this feature is not supported in diffusion mode", ERROR_TYPE_NOT_SUPPORTED);
+                slot.release();
+                return;
+            }
+
+            if (slot.task->tokens.empty()) {
+                SLT_WRN(slot, "%s", "empty prompt - releasing slot\n");
+
+                slot.print_timings();
+                send_final_response(slot);
+                slot.release();
+
+                return;
+            }
+
+            // every block decodes the whole [prefix | canvas] in one non-causal ubatch
+            if (slot.task->n_tokens() + diffusion_canvas > n_ubatch) {
+                send_error(slot,
+                           string_format("input (%d tokens) + canvas (%d) is too large to process. increase the "
+                                         "physical batch size (current batch size: %d)",
+                                         slot.task->n_tokens(), diffusion_canvas, n_ubatch),
+                           ERROR_TYPE_SERVER);
+                slot.release();
+                return;
+            }
+
+            if (slot.task->n_tokens() + diffusion_canvas > slot.n_ctx) {
+                send_error(slot,
+                           string_format("input (%d tokens) + canvas (%d) is larger than the max context size (%d)",
+                                         slot.task->n_tokens(), diffusion_canvas, slot.n_ctx),
+                           ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                slot.release();
+                return;
+            }
+
+            slot.n_decoded = 0;
+            slot.i_batch   = -1;
+
+            slot.n_prompt_tokens_processed = slot.task->n_tokens();
+
+            slot.prompt.tokens.clear();
+            slot.prompt.tokens.insert(slot.task->tokens.get_text_tokens());
+
+            const int32_t room = (std::min(slot.n_ctx, n_ubatch) - slot.task->n_tokens()) / diffusion_canvas;
+
+            int32_t n_blocks;
+            if (slot.task->params.n_predict > 0) {
+                n_blocks = (slot.task->params.n_predict + diffusion_canvas - 1) / diffusion_canvas;
+            } else {
+                n_blocks = std::max(1, slot.task->params.diffusion.blocks);
+            }
+
+            slot.diff_block_i  = 0;
+            slot.diff_n_blocks = std::min(n_blocks, std::max(1, room));
+
+            slot.state = SLOT_STATE_GENERATING;
+
+            SLT_INF(slot, "diffusion: prompt = %d tokens, canvas = %d, blocks = %d\n",
+                    slot.task->n_tokens(), diffusion_canvas, slot.diff_n_blocks);
+
+            // signal the client that the request has started processing
+            if (slot.task->params.stream) {
+                if (slot.task->params.return_progress) {
+                    send_partial_response(slot, {}, true);
+                } else {
+                    send_partial_response(slot, {}, false, true);
+                }
+            }
+        }
+
+        if (slot.state != SLOT_STATE_GENERATING) {
+            return;
+        }
+
+        const llama_tokens prefix = slot.prompt.tokens.get_text_tokens();
+
+        const int32_t prefix_len = (int32_t) prefix.size();
+        const int32_t max_length = prefix_len + diffusion_canvas;
+
+        auto finish = [&]() {
+            slot.print_timings();
+            send_final_response(slot);
+            metrics.on_prediction(slot);
+            slot.release();
+        };
+
+        if (max_length > n_ubatch || max_length > slot.n_ctx) {
+            // out of room mid-generation: finalize what we have
+            slot.truncated      = true;
+            slot.stop           = STOP_TYPE_LIMIT;
+            slot.has_next_token = false;
+            finish();
+            return;
+        }
+
+        diffusion_eb_params ebp = eb_base;
+
+        const auto & dprm = slot.task->params.diffusion;
+        if (dprm.eb_t_min         >= 0) { ebp.t_min                = dprm.eb_t_min; }
+        if (dprm.eb_t_max         >= 0) { ebp.t_max                = dprm.eb_t_max; }
+        if (dprm.eb_entropy_bound >= 0) { ebp.entropy_bound        = dprm.eb_entropy_bound; }
+        if (dprm.eb_stability     >= 0) { ebp.stability_threshold  = dprm.eb_stability; }
+        if (dprm.eb_confidence    >= 0) { ebp.confidence_threshold = dprm.eb_confidence; }
+        if (dprm.eb_max_steps     >  0) { ebp.max_denoising_steps  = dprm.eb_max_steps; }
+
+        ebp.seed       = slot.task->params.sampling.seed;
+        ebp.max_length = max_length;
+        ebp.kv_cache   = dprm.eb_kv_cache == 1 || (dprm.eb_kv_cache == 0 && n_gpu_devs <= 1);
+
+        std::vector<llama_token> output(max_length);
+
+        int32_t n_gen = 0;
+        diffusion_generate_entropy_bound(ctx_tgt, prefix.data(), output.data(), prefix_len, ebp, n_gen);
+
+        if (n_gen <= prefix_len) {
+            if (slot.n_decoded == 0) {
+                send_error(slot, "diffusion decode failed", ERROR_TYPE_SERVER);
+                slot.release();
+            } else {
+                slot.stop           = STOP_TYPE_LIMIT;
+                slot.has_next_token = false;
+                finish();
+            }
+            return;
+        }
+
+        if (slot.n_decoded == 0) {
+            // the first block includes the prompt prefill, attribute it to prompt processing
+            slot.t_start_generation  = ggml_time_us();
+            slot.t_prompt_processing = (slot.t_start_generation - slot.t_start_process_prompt) / 1e3;
+            metrics.on_prompt_eval(slot);
+        }
+
+        const llama_token * canvas = output.data() + prefix_len;
+
+        const size_t cut     = diffusion_trim_canvas(canvas, (size_t) diffusion_canvas);
+        const bool   has_eog = cut < (size_t) diffusion_canvas && llama_vocab_is_eog(vocab, canvas[cut]);
+        const size_t n_emit  = cut + (has_eog ? 1 : 0); // the EOG token sets STOP_TYPE_EOS in process_token
+
+        for (size_t i = 0; i < n_emit; i++) {
+            completion_token_output result;
+
+            const bool special = params_base.special ||
+                slot.task->params.sampling.preserved_tokens.find(canvas[i]) != slot.task->params.sampling.preserved_tokens.end();
+
+            result.tok          = canvas[i];
+            result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, special);
+            result.prob         = 1.0f;
+
+            slot.n_decoded += 1;
+            slot.t_token_generation = std::max<int64_t>(1, ggml_time_us() - slot.t_start_generation) / 1e3;
+
+            if (!process_token(result, slot)) {
+                finish();
+                return;
+            }
+        }
+
+        slot.diff_block_i += 1;
+        slot.prompt.tokens.insert(llama_tokens(canvas, canvas + cut));
+
+        if (cut < (size_t) diffusion_canvas) {
+            // cut by the repetition heuristic without an end token: stop cleanly
+            slot.stop           = STOP_TYPE_EOS;
+            slot.has_next_token = false;
+            finish();
+            return;
+        }
+
+        if (slot.diff_block_i >= slot.diff_n_blocks) {
+            slot.stop           = STOP_TYPE_LIMIT;
+            slot.has_next_token = false;
+            finish();
+            return;
+        }
+
+        // keep GENERATING: the next update_slots() call denoises the next block
+    }
+
     void update_slots() {
         // check if all slots are idle
         {
@@ -2408,6 +2756,17 @@ private:
             server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
             task.id = queue_tasks.get_new_id();
             queue_tasks.post(std::move(task));
+        }
+
+        // diffusion mode bypasses the batched autoregressive machinery: each call advances every
+        // active slot by one denoised block, so queued tasks (e.g. cancel) are serviced in between
+        if (diffusion_mode) {
+            for (auto & slot : slots) {
+                if (slot.is_processing()) {
+                    update_slot_diffusion(slot);
+                }
+            }
+            return;
         }
 
         // apply context-shift if needed

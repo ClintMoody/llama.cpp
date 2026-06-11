@@ -3863,7 +3863,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--diffusion-blocks"}, "N",
         string_format("max block-autoregressive blocks for block-diffusion models (default: %d)", params.diffusion.blocks),
         [](common_params & params, int value) { params.diffusion.blocks = value; }
-    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION, LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
         {"--diffusion-visual"},
         string_format("enable visual diffusion mode (show progressive generation) (default: %s)", params.diffusion.visual_mode ? "true" : "false"),
@@ -3921,37 +3921,37 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             else if (value == "auto") { params.diffusion.eb_mode = 0; }
             else { throw std::invalid_argument("--diffusion-eb must be auto|on|off"); }
         }
-    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION, LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
         {"--diffusion-eb-t-min"}, "F",
         "entropy-bound: temperature at the last step (default: from model metadata, else 0.4)",
         [](common_params & params, const std::string & value) { params.diffusion.eb_t_min = std::stof(value); }
-    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION, LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
         {"--diffusion-eb-t-max"}, "F",
         "entropy-bound: temperature at the first step (default: from model metadata, else 0.8)",
         [](common_params & params, const std::string & value) { params.diffusion.eb_t_max = std::stof(value); }
-    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION, LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
         {"--diffusion-eb-entropy-bound"}, "F",
         "entropy-bound: accept lowest-entropy tokens within this MI bound (default: from model metadata, else 0.1)",
         [](common_params & params, const std::string & value) { params.diffusion.eb_entropy_bound = std::stof(value); }
-    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION, LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
         {"--diffusion-eb-stability"}, "N",
         "entropy-bound: steps the argmax canvas must hold to stop (default: from model metadata, else 1)",
         [](common_params & params, int value) { params.diffusion.eb_stability = value; }
-    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION, LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
         {"--diffusion-eb-confidence"}, "F",
         "entropy-bound: stop once mean canvas entropy drops below this (default: from model metadata, else 0.005)",
         [](common_params & params, const std::string & value) { params.diffusion.eb_confidence = std::stof(value); }
-    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION, LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
         {"--diffusion-eb-max-steps"}, "N",
         "entropy-bound: max denoising steps (default: from model metadata, else 48)",
         [](common_params & params, int value) { params.diffusion.eb_max_steps = value; }
-    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION, LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
         {"--diffusion-kv-cache"}, "MODE",
         "entropy-bound: prefix KV cache (PREFILL prompt once, decode canvas-only per step): auto|on|off "
@@ -3962,7 +3962,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             else if (value == "auto") { params.diffusion.eb_kv_cache = 0; }
             else { throw std::invalid_argument("--diffusion-kv-cache must be auto|on|off"); }
         }
-    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION, LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
         { "-lr", "--learning-rate" }, "ALPHA",
         string_format("adamw or sgd optimizer alpha (default: %.2g); note: sgd alpha recommended ~10x (no momentum)", (double) params.lr.lr0),
