@@ -2529,6 +2529,15 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
             }
             return msg;
         }
+        // diffusion sampling has no grammar enforcement, so Gemma 4 style models can emit malformed
+        // channel markers; degrade to raw content instead of failing the whole request
+        if (!is_partial && params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4) {
+            LOG_WRN("%s: failed to parse message at pos %zu, returning raw content\n", __func__, (size_t) result.end);
+            common_chat_msg msg;
+            msg.role    = "assistant";
+            msg.content = effective_input;
+            return msg;
+        }
         throw std::runtime_error(std::string("Failed to parse input at pos ") + std::to_string(result.end) + ": " +
                                  effective_input.substr(result.end));
     }

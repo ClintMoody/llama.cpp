@@ -482,9 +482,9 @@ void diffusion_generate_entropy_bound(llama_context *             ctx,
     llama_batch batch = llama_batch_init(params.max_length, 0, 1);
 
     // Cached path: PREFILL the prompt once (writing the prefix K/V store), then each step DECODE only the
-    // canvas, reading the cached prefix - instead of re-decoding [prompt|canvas] every step. The packed
-    // canvas logits then start at row 0 (cached) instead of row n_input (unified).
-    const int32_t logit_off = params.kv_cache ? 0 : n_input;
+    // canvas, reading the cached prefix - instead of re-decoding [prompt|canvas] every step. Only canvas
+    // rows request logits, so the packed canvas logits start at row 0 in both modes.
+    const int32_t logit_off = 0;
     if (params.kv_cache) {
         llama_diffusion_set_phase(model, /*PKV_PREFILL=*/1, n_input);
         llama_diffusion_set_sc(model, nullptr, 0.0f, 1.0f, false);
@@ -494,7 +494,7 @@ void diffusion_generate_entropy_bound(llama_context *             ctx,
             batch.pos[i]       = i;
             batch.n_seq_id[i]  = 1;
             batch.seq_id[i][0] = 0;
-            batch.logits[i]    = 1;  // encode() forces all rows to output anyway; set them so it stays quiet
+            batch.logits[i]    = i == n_input - 1;  // prefill logits are unused; request a single row
         }
         if (llama_decode(ctx, batch) != 0) {
             LOG_ERR("%s: PREFILL decode failed\n", __func__);
@@ -531,7 +531,7 @@ void diffusion_generate_entropy_bound(llama_context *             ctx,
                 batch.pos[i]       = i;
                 batch.n_seq_id[i]  = 1;
                 batch.seq_id[i][0] = 0;
-                batch.logits[i]    = 1;
+                batch.logits[i]    = i >= n_input;  // only canvas rows are read
             }
         }
 

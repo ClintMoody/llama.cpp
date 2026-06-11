@@ -1005,6 +1005,9 @@ private:
             // enable self-conditioning before context creation so the compute reserve includes it
             llama_diffusion_set_sc(model_tgt, nullptr, 0.0f, 1.0f, true);
 
+            // generation requests logits only for canvas rows; size the output buffer accordingly
+            params_base.n_outputs_max = diffusion_canvas + 1;
+
             auto cparams = common_context_params_to_llama(params_base);
 
             ctx_diffusion.reset(llama_init_from_model(model_tgt, cparams));
