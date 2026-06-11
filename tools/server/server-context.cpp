@@ -801,6 +801,7 @@ private:
                 gguf_free(meta);
             }
 
+            // keep in sync with llm_arch_is_diffusion in src/llama-arch.cpp
             diffusion_mode = arch == "diffusion-gemma" || arch == "dream" || arch == "llada" ||
                              arch == "llada-moe"       || arch == "rnd1";
         }
@@ -1623,7 +1624,8 @@ private:
         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
 
         // initialize samplers
-        if (task.need_sampling()) {
+        // diffusion generation samples inside the EB engine; the slot sampler would be unused
+        if (task.need_sampling() && !diffusion_mode) {
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
             } catch (std::exception & e) {
@@ -1640,9 +1642,6 @@ private:
 
             // TODO: speculative decoding requires multiple samples per batch - not supported yet
             backend_sampling &= !(slot.can_speculate());
-
-            // the diffusion path does its own sampling on the full logits
-            backend_sampling &= !diffusion_mode;
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             backend_sampling &= !need_pre_sample_logits;
@@ -2659,6 +2658,14 @@ private:
         if (dprm.eb_stability     >= 0) { ebp.stability_threshold  = dprm.eb_stability; }
         if (dprm.eb_confidence    >= 0) { ebp.confidence_threshold = dprm.eb_confidence; }
         if (dprm.eb_max_steps     >  0) { ebp.max_denoising_steps  = dprm.eb_max_steps; }
+
+        // request-supplied overrides can be arbitrary; keep the schedule sane and bounded
+        ebp.max_denoising_steps  = std::clamp(ebp.max_denoising_steps, 1, 512);
+        ebp.t_min                = std::clamp(ebp.t_min, 0.01f, 100.0f);
+        ebp.t_max                = std::clamp(ebp.t_max, ebp.t_min, 100.0f);
+        ebp.entropy_bound        = std::max(0.0f, ebp.entropy_bound);
+        ebp.stability_threshold  = std::max(0,    ebp.stability_threshold);
+        ebp.confidence_threshold = std::max(0.0f, ebp.confidence_threshold);
 
         ebp.seed       = slot.task->params.sampling.seed;
         ebp.max_length = max_length;
